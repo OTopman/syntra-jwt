@@ -1,0 +1,401 @@
+// Production-Hardened Adversarial E2E Suite for `packages/jwt`
+// Verifies: HS256, HS512, RS256 (real OpenSSL RSA-2048), ES256 (NIST P-256 + RFC 6979), EdDSA,
+// RFC 7517 JWKS live fetch (`/.well-known/jwks.json` for RSA + EC P-256 + OKP Ed25519),
+// multi-audience JSON arrays, scientific-notation NumericDate (`9e9`), wrong-type claim rejection,
+// empty-secret rejection, Base64URL malleability/padding rejection, `crit` & `typ` enforcement,
+// UTF-16 surrogate pairs (`\uD83D\uDE00`), concurrent thread-safe KeyRing rotation,
+// OAuth2 RFC 6749 `client_secret_basic` + error parsing, and hardened RFC 6750 `JwtMiddleware`.
+
+import "crypto";
+import "http";
+import "web";
+import "net";
+import "jwt";
+
+func assertTrue(bool cond, string msg): void {
+    if (!cond) {
+        throw new ValueError("ASSERTION FAILED: " + msg);
+    }
+}
+
+func assertEq(string actual, string expected, string msg): void {
+    if (actual != expected) {
+        throw new ValueError("ASSERTION FAILED (" + msg + "): expected '" + expected + "', got '" + actual + "'");
+    }
+}
+
+func assertEqInt(int actual, int expected, string msg): void {
+    if (actual != expected) {
+        throw new ValueError("ASSERTION FAILED (" + msg + "): expected " + expected + ", got " + actual);
+    }
+}
+
+func assertInvalid(JwtVerifyResult res, string label): void {
+    bool ok = match (res) {
+        JwtVerifyResult.Invalid(_) => true,
+        _ => false,
+    };
+    assertTrue(ok, label + " must be Invalid");
+}
+
+func assertExpired(JwtVerifyResult res, string label): void {
+    bool ok = match (res) {
+        JwtVerifyResult.Expired(_) => true,
+        _ => false,
+    };
+    assertTrue(ok, label + " must be Expired");
+}
+
+func testAllAlgorithmsAndAdversarialAttacks(): void {
+    int now = 1767100000;
+
+    // 1. Multi-audience claims + HS256 + HS512 + ES256 + EdDSA
+    JwtClaims c1 = new JwtClaims()
+        .subject("user_42")
+        .issuer("https://auth.syntra.dev")
+        .addAudience("web-app")
+        .addAudience("ride-api")
+        .jwtId("jti-2026")
+        .issuedAt(now)
+        .notBefore(now - 10)
+        .expiresAt(now + 3600)
+        .claim("role", "driver")
+        .claim("note", "line1\n\"quoted\"\\path")
+        .claimInt("tier", 3)
+        .claimBool("verified", true);
+
+    string hs256Tok = Jwt.signHs256(c1, "super-secret-hs256-key-32-bytes!", "hs-k1");
+    string hs512Tok = Jwt.signHs512(c1, "super-secret-hs512-key-64-bytes-padded-for-security-strength!!", "hs-k2");
+
+    int[] ecPriv = EcdsaP256.generatePrivateKey();
+    int[] ecPub64 = EcdsaP256.publicKey(ecPriv);
+    int[] ecX = EcdsaP256.publicKeyX(ecPub64);
+    int[] ecY = EcdsaP256.publicKeyY(ecPub64);
+    string es256Tok = Jwt.signEs256(c1, ecPriv, "ec-k1");
+
+    int[] edSeed = Ed25519.generateSeed();
+    int[] edPub = Ed25519.publicKey(edSeed);
+    string edTok = Jwt.signEdDsa(c1, edSeed, "ed-k1");
+
+    JwtVerifyOptions aud2Opts = new JwtVerifyOptions()
+        .requireIssuer("https://auth.syntra.dev")
+        .requireAudience("ride-api")
+        .requireExpiration()
+        .clockSkewSeconds(30)
+        .nowEpochSec(now + 100);
+
+    JwtVerifyResult rHs256 = Jwt.verifyHs256(hs256Tok, "super-secret-hs256-key-32-bytes!", aud2Opts);
+    assertTrue(rHs256.isValid(), "HS256 multi-audience valid");
+    JwtClaims v1 = rHs256.claimsOrNull()!;
+    assertEq(v1.sub, "user_42", "sub");
+    assertTrue(v1.hasAudience("web-app") && v1.hasAudience("ride-api") && v1.hasAudience("other") == false, "aud array");
+    assertEqInt(v1.getIntClaim("tier") ?? 0, 3, "tier int claim");
+    assertTrue(v1.getBoolClaim("verified") ?? false, "verified bool claim");
+
+    assertTrue(Jwt.verifyHs512(hs512Tok, "super-secret-hs512-key-64-bytes-padded-for-security-strength!!", aud2Opts).isValid(), "HS512 valid");
+    assertTrue(Jwt.verifyEs256(es256Tok, ecX, ecY, new JwtVerifyOptions().requireAlgorithm(JwtAlg.ES256).requireAudience("ride-api").nowEpochSec(now)).isValid(), "ES256 valid");
+    assertTrue(Jwt.verifyEdDsa(edTok, edPub, new JwtVerifyOptions().requireAlgorithm(JwtAlg.EdDSA).requireAudience("web-app").nowEpochSec(now)).isValid(), "EdDSA valid");
+
+    // 2. Empty HMAC secret MUST be rejected on verifyHs256 / verifyHs512!
+    string emptySecretForged = Base64.encodeUrlString("{\"alg\":\"HS256\",\"typ\":\"JWT\"}")
+        + "." + Base64.encodeUrlString(c1.toJson());
+    int[] emptyMac = HmacSha256.computeBytes([], Sha256.utf8Bytes(emptySecretForged));
+    string emptyTok = emptySecretForged + "." + Base64.encodeUrl(emptyMac);
+    assertInvalid(Jwt.verifyHs256(emptyTok, "", new JwtVerifyOptions().nowEpochSec(now)), "empty HS256 secret");
+    assertInvalid(Jwt.verifyHs512(emptyTok, "", new JwtVerifyOptions().nowEpochSec(now)), "empty HS512 secret");
+
+    // 3. Base64URL signature malleability (padding `=` or flipped unused trailing bits) MUST be rejected!
+    assertInvalid(Jwt.verifyHs256(hs256Tok + "=", "super-secret-hs256-key-32-bytes!", new JwtVerifyOptions().nowEpochSec(now)), "padded Base64URL sig rejected");
+    int lastChar = hs256Tok.charCodeAt(hs256Tok.length() - 1);
+    string mutatedTail = "B";
+    if (lastChar == 66) { mutatedTail = "C"; }
+    // Flip trailing non-canonical bit on 43-char (32-byte) HS256 signature
+    string malleableTok = hs256Tok.slice(0, hs256Tok.length() - 1) + mutatedTail;
+    assertInvalid(Jwt.verifyHs256(malleableTok, "super-secret-hs256-key-32-bytes!", new JwtVerifyOptions().nowEpochSec(now)), "non-canonical trailing-bit sig rejected");
+
+    // 4. Scientific-notation nbf (`9e9` = 9,000,000,000) MUST NOT truncate to 9!
+    string sciHdr = Base64.encodeUrlString("{\"alg\":\"HS256\",\"typ\":\"JWT\"}");
+    string sciPayload = Base64.encodeUrlString("{\"sub\":\"u1\",\"nbf\":9e9,\"exp\":9.5e9}");
+    string sciIn = sciHdr + "." + sciPayload;
+    string sciTok = sciIn + "." + Base64.encodeUrl(HmacSha256.computeBytes(Sha256.utf8Bytes("k"), Sha256.utf8Bytes(sciIn)));
+    assertInvalid(Jwt.verifyHs256(sciTok, "k", new JwtVerifyOptions().nowEpochSec(now)), "scientific notation nbf=9e9 rejected as future");
+
+    // 5. Wrong-type registered claims (`"exp": "1000"`, `"exp": null`, `"nbf": "9999999999"`) MUST be rejected!
+    string wtPayload = Base64.encodeUrlString("{\"sub\":\"u1\",\"exp\":\"1000\"}");
+    string wtIn = sciHdr + "." + wtPayload;
+    string wtTok = wtIn + "." + Base64.encodeUrl(HmacSha256.computeBytes(Sha256.utf8Bytes("k"), Sha256.utf8Bytes(wtIn)));
+    assertInvalid(Jwt.verifyHs256(wtTok, "k", new JwtVerifyOptions().nowEpochSec(now)), "string exp rejected");
+
+    string nullExpPayload = Base64.encodeUrlString("{\"sub\":\"u1\",\"exp\":null}");
+    string neIn = sciHdr + "." + nullExpPayload;
+    string neTok = neIn + "." + Base64.encodeUrl(HmacSha256.computeBytes(Sha256.utf8Bytes("k"), Sha256.utf8Bytes(neIn)));
+    assertInvalid(Jwt.verifyHs256(neTok, "k", new JwtVerifyOptions().nowEpochSec(now)), "null exp rejected");
+
+    // 6. RFC 7515 §4.1.11 unsupported `crit` header MUST be rejected!
+    string critHdr = Base64.encodeUrlString("{\"alg\":\"HS256\",\"typ\":\"JWT\",\"crit\":[\"b64\"],\"b64\":false}");
+    string critIn = critHdr + "." + Base64.encodeUrlString("{\"sub\":\"u1\"}");
+    string critTok = critIn + "." + Base64.encodeUrl(HmacSha256.computeBytes(Sha256.utf8Bytes("k"), Sha256.utf8Bytes(critIn)));
+    assertInvalid(Jwt.verifyHs256(critTok, "k", new JwtVerifyOptions().nowEpochSec(now)), "unsupported crit header rejected");
+
+    // 7. RFC 8725 `typ` pinning rejects mismatched token type
+    assertInvalid(Jwt.verifyEs256(es256Tok, ecX, ecY, new JwtVerifyOptions().requireType("at+jwt").nowEpochSec(now)), "typ mismatch rejected");
+    assertTrue(Jwt.verifyEs256(es256Tok, ecX, ecY, new JwtVerifyOptions().requireType("jwt").nowEpochSec(now)).isValid(), "typ case-insensitive match");
+
+    // 8. Exact RFC 7519 §4.1.4 exp boundary: now == exp with skew == 0 MUST be Expired!
+    assertTrue(Jwt.verifyEs256(es256Tok, ecX, ecY, new JwtVerifyOptions().clockSkewSeconds(0).nowEpochSec(now + 3599)).isValid(), "1s before exp valid");
+    assertExpired(Jwt.verifyEs256(es256Tok, ecX, ecY, new JwtVerifyOptions().clockSkewSeconds(0).nowEpochSec(now + 3600)), "at exact exp expired");
+
+    // 9. UTF-16 surrogate pair (`\uD83D\uDE00` = U+1F600) decodes cleanly!
+    string emojiPayload = Base64.encodeUrlString("{\"sub\":\"u1\",\"emoji\":\"\\uD83D\\uDE00\"}");
+    string emIn = sciHdr + "." + emojiPayload;
+    string emTok = emIn + "." + Base64.encodeUrl(HmacSha256.computeBytes(Sha256.utf8Bytes("k"), Sha256.utf8Bytes(emIn)));
+    JwtVerifyResult emRes = Jwt.verifyHs256(emTok, "k", new JwtVerifyOptions().nowEpochSec(now));
+    assertTrue(emRes.isValid(), "UTF-16 surrogate pair valid");
+    assertEq(emRes.claimsOrNull()!.getClaim("emoji") ?? "", String.fromCharCode(128512), "surrogate pair decoded to U+1F600");
+
+    // 10. Duplicate JSON keys rejected
+    string dupPayload = Base64.encodeUrlString("{\"sub\":\"user\",\"sub\":\"admin\"}");
+    string dupIn = sciHdr + "." + dupPayload;
+    string dupTok = dupIn + "." + Base64.encodeUrl(HmacSha256.computeBytes(Sha256.utf8Bytes("k"), Sha256.utf8Bytes(dupIn)));
+    assertInvalid(Jwt.verifyHs256(dupTok, "k", new JwtVerifyOptions().nowEpochSec(now)), "duplicate JSON keys rejected");
+
+    // 11. Concurrent thread-safe JwtKeyRing rotation under active verification (4 workers)
+    JwtKeyRing concRing = new JwtKeyRing()
+        .addEd25519("ed-k1", edPub)
+        .addEcP256("ec-k1", ecX, ecY);
+    Task[] workers = [];
+    int w = 0;
+    while (w < 3) {
+        workers.push(Task.spawn(() => {
+            int i = 0;
+            while (i < 20) {
+                assertTrue(Jwt.verifyWithRing(edTok, concRing, new JwtVerifyOptions().nowEpochSec(now)).isValid(), "concurrent EdDSA verify");
+                assertTrue(Jwt.verifyWithRing(es256Tok, concRing, new JwtVerifyOptions().nowEpochSec(now)).isValid(), "concurrent ES256 verify");
+                i = i + 1;
+            }
+            return 1;
+        }));
+        w = w + 1;
+    }
+    workers.push(Task.spawn(() => {
+        int i = 0;
+        while (i < 20) {
+            concRing.addHmacSha256("rot-" + i, "rotating-secret-" + i);
+            concRing.removeKey("rot-" + i);
+            i = i + 1;
+        }
+        return 1;
+    }));
+    int wi = 0;
+    while (wi < workers.length()) {
+        workers[wi].await();
+        wi = wi + 1;
+    }
+}
+
+func testLiveJwksOAuth2AndMiddleware(): void {
+    // Real OpenSSL 4.1.0 RSA-2048 JWK (`n`, `e`) + signed RS256 `at+jwt` with multi-element `aud` array!
+    string rsaNB64 = "rS2DYAMrb5X2OfwM3y0g4cWjxIEbrC-BDAb_hY6kpG8LSAG9AL3n60sgQDi8IiusWBH6N0UR8i_eavrHI9Vr5Kl9Nh_7HSKpgAsmveiLY9DPpnrwGHm8YhtSDHIQtOma9Fdtd3UllI3MGgK5sHf2YNGuAKRHrFPGu1E1VkbRCalGy5pjVDzfDtcZeFphU4zY3Nmd80d6vbcIshj4vZrYGBBI_9TCyKIsO1U7XaB7QFRflQ-OKTgNGzt7xUSI6HAtCyrZPF62ek5NSTWotbiZ-C-oceFadAKlicvXmtBEPBwSQcU1z1VDybW3eWHwP5GfayiPXSseBmjgBN203tCvnw";
+    string rsaEB64 = "AQAB";
+    string rsaJwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6Im9pZGMtcnNhLTIwMjYifQ.eyJzdWIiOiJvaWRjX3VzZXJfMSIsImlzcyI6Imh0dHBzOi8vYWNjb3VudHMuZ29vZ2xlLmNvbSIsImF1ZCI6WyJ3ZWItYXBwIiwicmlkZS1hcGkiXSwiZXhwIjoxOTAwMDAwMDAwLCJuYmYiOjE3MDAwMDAwMDB9.X2RY32tyXRRlUpdqDm3hUw70p111HAy9VePMbor0ZluW3CqTLYwexkp9N_-i_EaIgkWVimuLf5itiklyfcWcN_9HoBqxtanUCKxmxzqJ-_jKQQ9ZxrZK-f0CIFb8LwvSrAazsmsUCaSMBp6EVQurnJERqLyUxn7vLwS5k3MhZ9Yi0UZDqPDhKLy7mQXFUBLge1qQKSpHsydQ48edMJjSha5EhdzVxaHYBKJU6KxIFwUVOmnQ-3yM_Dgfrd2SgCX-DtloGk3m-TDKye304q_W2ht883NEx1rhaEjxzAH3JYPLKTaswgircqdiqfWEcgkdvlxVAZmfBK6DaMC4l-DJuQ";
+
+    int[] ecPriv = EcdsaP256.generatePrivateKey();
+    int[] ecPub64 = EcdsaP256.publicKey(ecPriv);
+    string ecXB64 = Base64.encodeUrl(EcdsaP256.publicKeyX(ecPub64));
+    string ecYB64 = Base64.encodeUrl(EcdsaP256.publicKeyY(ecPub64));
+
+    int[] edSeed = Ed25519.generateSeed();
+    string edPubB64 = Base64.encodeUrl(Ed25519.publicKey(edSeed));
+
+    string jwksPayload = "{\"keys\":["
+        + "{\"kty\":\"RSA\",\"use\":\"sig\",\"alg\":\"RS256\",\"kid\":\"bad-weak-rsa\",\"n\":\"AQAB\",\"e\":\"AQAB\"},"
+        + "{\"kty\":\"RSA\",\"key_ops\":[\"encrypt\"],\"alg\":\"RS256\",\"kid\":\"ignored-ops-enc\",\"n\":\"" + rsaNB64 + "\",\"e\":\"" + rsaEB64 + "\"},"
+        + "{\"kty\":\"RSA\",\"use\":\"sig\",\"key_ops\":[\"verify\"],\"alg\":\"RS256\",\"kid\":\"oidc-rsa-2026\",\"n\":\"" + rsaNB64 + "\",\"e\":\"" + rsaEB64 + "\"},"
+        + "{\"kty\":\"EC\",\"use\":\"sig\",\"alg\":\"ES256\",\"kid\":\"oidc-ec-2026\",\"crv\":\"P-256\",\"x\":\"" + ecXB64 + "\",\"y\":\"" + ecYB64 + "\"},"
+        + "{\"kty\":\"OKP\",\"use\":\"sig\",\"alg\":\"EdDSA\",\"kid\":\"oidc-ed-2026\",\"crv\":\"Ed25519\",\"x\":\"" + edPubB64 + "\"},"
+        + "{\"kty\":\"RSA\",\"use\":\"enc\",\"kid\":\"ignored-enc-key\",\"n\":\"" + rsaNB64 + "\",\"e\":\"" + rsaEB64 + "\"}"
+        + "]}";
+
+    PkcePair pkce = OAuth2.generatePkce();
+    string expectedBasic = "Basic " + Base64.encodeString("ride-client:top-secret-42");
+
+    // 1. Live mock OIDC IdP hosting /.well-known/jwks.json & /oauth/token (enforcing RFC 6749 HTTP Basic!)
+    App idpApp = new App();
+    idpApp.get("/.well-known/jwks.json", (Context ctx) => {
+        ctx.json(jwksPayload);
+    });
+    idpApp.post("/oauth/token", (Context ctx) => {
+        if (ctx.header("Authorization") != expectedBasic) {
+            ctx.status(401).json("{\"error\":\"invalid_client\",\"error_description\":\"Basic auth required\"}");
+            return;
+        }
+        if (ctx.body().contains("code=bad_code")) {
+            ctx.status(400).json("{\"error\":\"invalid_grant\",\"error_description\":\"Code expired\"}");
+            return;
+        }
+        JwtClaims accessClaims = new JwtClaims()
+            .subject("rider_77")
+            .issuer("https://idp.syntra.dev")
+            .addAudience("ride-api")
+            .expiresIn(3600)
+            .claim("role", "rider")
+            .claimInt("level", 5);
+        string esTok = Jwt.signEs256(accessClaims, ecPriv, "oidc-ec-2026");
+        ctx.json("{\"access_token\":" + JwtJson.escapeString(esTok)
+            + ",\"token_type\":\"Bearer\",\"expires_in\":3600,\"refresh_token\":\"rt_1\",\"scope\":\"openid\"}");
+    });
+
+    Task idpTask = Task.spawn(() => { idpApp.listenAsyncOn("127.0.0.1", 0, 0); return 0; });
+    while (idpApp.boundPort.load() == 0) { Task.sleep(10); }
+    int idpPort = idpApp.boundPort.load();
+
+    // 2. Fetch JWKS live from /.well-known/jwks.json and verify RSA + EC + EdDSA keys!
+    JwtKeyRing ring = new JwtKeyRing();
+    int loadedCount = ring.fetchJwks("127.0.0.1", idpPort, "/.well-known/jwks.json", false, "");
+    assertEqInt(loadedCount, 3, "JWKS loaded RSA + EC + OKP and skipped use=enc");
+
+    // Verify real OpenSSL RSA-2048 JWT via JWKS-loaded ring with typ=at+jwt and aud=ride-api!
+    JwtVerifyOptions rsaOpts = new JwtVerifyOptions()
+        .requireAlgorithm(JwtAlg.RS256)
+        .requireType("at+jwt")
+        .requireIssuer("https://accounts.google.com")
+        .requireAudience("ride-api")
+        .nowEpochSec(1767100000);
+    JwtVerifyResult rsaRes = Jwt.verifyWithRing(rsaJwt, ring, rsaOpts);
+    assertTrue(rsaRes.isValid(), "Real OpenSSL RSA-2048 JWT verified via live JWKS");
+    assertEq(rsaRes.claimsOrNull()!.sub, "oidc_user_1", "OpenSSL RS256 subject");
+
+    // Verify OAuth2 client_secret_basic + structured RFC 6749 error parsing
+    OAuth2Client oauth = new OAuth2Client(new OAuth2Config(
+        "ride-client", "top-secret-42", "https://idp.syntra.dev/authorize",
+        "127.0.0.1", idpPort, "/oauth/token", false, "https://app.syntra.dev/cb"
+    ));
+    OAuth2Token tok = oauth.exchangeCode("good_code", pkce.verifier);
+    assertEq(tok.tokenType, "Bearer", "OAuth2 Basic auth token exchange");
+
+    bool caughtOauthErr = false;
+    try {
+        oauth.exchangeCode("bad_code", pkce.verifier);
+    } catch (JwtError e) {
+        caughtOauthErr = e.message.contains("invalid_grant: Code expired");
+    }
+    assertTrue(caughtOauthErr, "OAuth2 parses RFC 6749 error & error_description");
+
+    // 3. Protected API with hardened JwtMiddleware (excluded /healthz, CORS OPTIONS, ctx.locals isolation)
+    AtomicInt handlerRuns = new AtomicInt(0);
+    App apiApp = new App();
+    JwtMiddlewareOptions mwOpts = new JwtMiddlewareOptions().excludePath("/healthz");
+    JwtVerifyOptions apiVerifyOpts = new JwtVerifyOptions()
+        .requireAlgorithm(JwtAlg.ES256)
+        .requireIssuer("https://idp.syntra.dev")
+        .requireAudience("ride-api")
+        .requireExpiration();
+    apiApp.use(JwtMiddleware.bearerWithOptions(ring, apiVerifyOpts, mwOpts));
+    apiApp.get("/healthz", (Context ctx) => { ctx.text("ok"); });
+    apiApp.options("/api/me/:_jwt_sub", (Context ctx) => { ctx.noContent(); });
+    apiApp.get("/api/me/:_jwt_sub", (Context ctx) => {
+        handlerRuns.fetchAdd(1);
+        // Verified subject MUST come from ctx.locals (NOT spoofed URL param `_jwt_sub`!)
+        ctx.json("{\"sub\":" + JwtJson.escapeString(JwtMiddleware.subject(ctx))
+            + ",\"level\":" + JwtJson.escapeString(JwtMiddleware.claim(ctx, "level")) + "}");
+    });
+
+    Task apiTask = Task.spawn(() => { apiApp.listenAsyncOn("127.0.0.1", 0, 0); return 0; });
+    while (apiApp.boundPort.load() == 0) { Task.sleep(10); }
+    int apiPort = apiApp.boundPort.load();
+
+    // Excluded /healthz works without auth
+    assertEqInt(HttpClient.get("127.0.0.1", apiPort, "/healthz").statusCode, 200, "excluded /healthz -> 200");
+    // CORS OPTIONS preflight works without auth
+    assertEqInt(HttpClient.options("127.0.0.1", apiPort, "/api/me/spoof").statusCode, 204, "CORS OPTIONS -> 204");
+
+    // Missing token -> 401, handler MUST NOT run, RFC 6750 WWW-Authenticate omits error=
+    HttpResponse r401 = HttpClient.get("127.0.0.1", apiPort, "/api/me/spoof");
+    assertEqInt(r401.statusCode, 401, "missing token -> 401");
+    assertEqInt(handlerRuns.load(), 0, "handler MUST NOT execute on 401");
+    assertTrue(r401.getHeader("WWW-Authenticate").contains("error=") == false, "RFC 6750 omits error= when missing");
+
+    // Oversized 1500-byte RS256 signature against live middleware MUST return 401 (NEVER crash with HTTP 500 in AOT!)
+    int[] bigSig = [];
+    int bsi = 0;
+    while (bsi < 1500) { bigSig.push(65); bsi = bsi + 1; }
+    string[] rsaSegs = rsaJwt.split(".");
+    string oversizedRsaJwt = rsaSegs[0] + "." + rsaSegs[1] + "." + Base64.encodeUrl(bigSig);
+    Map<string, string> bigHdrs = new Map<string, string>();
+    bigHdrs.set("Authorization", "Bearer " + oversizedRsaJwt);
+    HttpResponse rBigSig = HttpClient.requestWithHeaders("GET", "127.0.0.1", apiPort, "/api/me/spoof", "", "", bigHdrs);
+    assertEqInt(rBigSig.statusCode, 401, "oversized 1500B RS256 signature -> 401 (never 500!)");
+
+    // Audit regression checks: INT64_MIN nbf overflow-safe, nested invalid JSON rejected, trailing comma rejected, atomic replaceJwksJson evicts revoked key!
+    JwtClaims minNbfClaims = new JwtClaims().subject("edge").expiresAt(1900000000);
+    minNbfClaims.hasNbf = true;
+    minNbfClaims.nbf = -9223372036854775807 - 1;
+    string minNbfTok = Jwt.signHs256(minNbfClaims, "k-edge-secret", "");
+    JwtVerifyOptions edgeOpts = new JwtVerifyOptions().nowEpochSec(1767100000).clockSkewSeconds(30);
+    assertTrue(Jwt.verifyHs256(minNbfTok, "k-edge-secret", edgeOpts).isValid(), "INT64_MIN nbf does not underflow");
+
+    bool badSkew = false;
+    try { new JwtVerifyOptions().clockSkewSeconds(999999); } catch (ValueError e) { badSkew = true; }
+    assertTrue(badSkew, "unbounded clockSkewSeconds rejected");
+
+    bool badNested = false;
+    try { JwtJson.parseObjectStrict("{\"sub\":\"u1\",\"ext\":{!!!}}"); } catch (JwtError e) { badNested = true; }
+    assertTrue(badNested, "invalid nested JSON rejected");
+
+    bool badTrail = false;
+    try { JwtJson.tryParseStringArray("[\"a\",]"); } catch (JwtError e) { badTrail = true; }
+    assertTrue(badTrail, "trailing comma in string array rejected");
+
+    // Concurrent HS256 key rotation race check: forged all-zero key MUST NEVER verify as valid!
+    JwtKeyRing rotRing = new JwtKeyRing().addHmacSha256("rot1", "secret-alpha-123456");
+    int[] zeroKey19 = [];
+    int zki = 0;
+    while (zki < 19) { zeroKey19.push(0); zki = zki + 1; }
+    string hdrZ = Base64.encodeUrlString("{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"rot1\"}");
+    string payZ = Base64.encodeUrlString("{\"sub\":\"forger\"}");
+    string forgedZeroTok = hdrZ + "." + payZ + "." + Base64.encodeUrl(HmacSha256.computeBytes(zeroKey19, Sha256.utf8Bytes(hdrZ + "." + payZ)));
+    AtomicInt forgedAccepted = new AtomicInt(0);
+    Task rotVerTask = Task.spawn(() => {
+        int r = 0;
+        while (r < 40) {
+            if (Jwt.verifyWithRing(forgedZeroTok, rotRing, new JwtVerifyOptions()).isValid()) {
+                forgedAccepted.fetchAdd(1);
+            }
+            r = r + 1;
+        }
+        return 0;
+    });
+    int rm = 0;
+    while (rm < 20) {
+        rotRing.removeKey("rot1");
+        rotRing.addHmacSha256("rot1", "secret-alpha-123456");
+        rm = rm + 1;
+    }
+    rotVerTask.await();
+    assertEqInt(forgedAccepted.load(), 0, "concurrent removeKey+verifyWithRing NEVER accepts forged all-zero HMAC key");
+
+    // Atomic replaceJwksJson evicts dropped keys
+    int replacedCount = ring.replaceJwksJson("{\"keys\":[{\"kty\":\"EC\",\"use\":\"sig\",\"alg\":\"ES256\",\"kid\":\"oidc-ec-2026\",\"crv\":\"P-256\",\"x\":\"" + ecXB64 + "\",\"y\":\"" + ecYB64 + "\"}]}");
+    assertEqInt(replacedCount, 1, "replaceJwksJson kept 1 key");
+    assertTrue(ring.getKey("oidc-rsa-2026") == null, "replaceJwksJson evicted revoked RSA key");
+
+    // Valid ES256 token from OAuth2 -> 200, verified sub="rider_77" (NOT URL param "spoof"!), int claim preserved!
+    Map<string, string> okHdrs = new Map<string, string>();
+    okHdrs.set("Authorization", "Bearer " + tok.accessToken);
+    HttpResponse r200 = HttpClient.requestWithHeaders("GET", "127.0.0.1", apiPort, "/api/me/spoof", "", "", okHdrs);
+    assertEqInt(r200.statusCode, 200, "valid ES256 token -> 200");
+    assertEqInt(handlerRuns.load(), 1, "handler ran once");
+    assertTrue(r200.body.contains("\"sub\":\"rider_77\""), "ctx.locals immune to URL param spoofing");
+    assertTrue(r200.body.contains("\"level\":\"5\""), "int claim preserved in ctx.locals");
+
+    idpApp.stop();
+    apiApp.stop();
+    idpTask.await();
+    apiTask.await();
+}
+
+func main(): void {
+    testAllAlgorithmsAndAdversarialAttacks();
+    testLiveJwksOAuth2AndMiddleware();
+    println("JWT_HARDENED_E2E_OK");
+}

@@ -1,0 +1,5 @@
+/target/
+/.syntra/
+*.key
+*.synpkg
+.DS_Store

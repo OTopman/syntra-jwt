@@ -1,0 +1,20 @@
+name: JWT CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Syntra CLI
+        run: curl -fsSL https://raw.githubusercontent.com/OTopman/syntra/main/scripts/install.sh | sh
+      - name: Add Syntra to PATH
+        run: echo "$HOME/.syntra/bin" >> "$GITHUB_PATH"
+      - name: Check JWT library entry point
+        run: syn check src/main.syn
+      - name: Run JWT & JWKS E2E suite
+        run: syn run tests/test_jwt_e2e.syn
